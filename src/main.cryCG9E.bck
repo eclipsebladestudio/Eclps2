@@ -1,0 +1,204 @@
+#include <complex.h>
+#include <stdio.h>
+#include <malloc.h>
+#include <sys/types.h>
+#include <unistd.h>
+#include <stdint.h>
+#include <stdbool.h>
+
+#define PSMCT32  0x00
+#define PSMCT24  0x01
+#define PSMCT16  0x02
+#define PSMCT16S 0x10
+
+static uint64_t convertLEtoBE64(uint64_t value) {
+  union {
+    struct {
+      uint8_t  sevByte: 8;
+      uint8_t  sixByte: 8;
+      uint8_t  eigByte: 8;
+      uint8_t  fivByte: 8;
+      uint8_t  fouByte: 8;
+      uint8_t  thiByte: 8;
+      uint8_t  secByte: 8;
+      uint8_t  firByte: 8;
+    } bytes;
+    uint64_t value;
+  } temporary;
+
+  temporary.bytes.firByte = value;
+  temporary.bytes.secByte = value >> 8;
+  temporary.bytes.thiByte = value >> 16;
+  temporary.bytes.fouByte = value >> 24;
+  temporary.bytes.fivByte = value >> 32;
+  temporary.bytes.sixByte = value >> 40;
+  temporary.bytes.sevByte = value >> 48;
+  temporary.bytes.eigByte = value >> 56;
+  return temporary.value;
+};
+
+typedef struct GSmain {
+  /* Coloque registradores aqui */
+  volatile uint64_t*  pMode;  
+  volatile uint64_t*  BgColor;
+  volatile uint64_t*  Display1;
+  volatile uint64_t*  DispFB1;
+  volatile uint64_t*  Display2;
+  volatile uint64_t*  DispFB2;
+} GSmain;
+
+typedef union {
+  struct { 
+    uint64_t  FBP: 9; /* Endereço pra GS usar de framebuffer */
+    uint64_t  FBW: 6; /* Largura da tela dividio por 64 (Width / 64) */
+
+    /* FOCO: Use caso queira alterar o tipo de pixel que é altamente
+    desejável dependendo do projeto */
+    uint64_t  PSM: 5;
+
+    uint64_t  DBX: 11; /* Posição do FrameBuffer X */
+    uint64_t  DBY: 11; /* Posição do FrameBuffer Y */
+  } options;
+  uint64_t  value;
+} unionFrameBuffer;
+
+typedef union {
+  struct {
+    uint  en1: 1;
+    uint  en2: 1;
+    uint  crtMD: 3;
+    uint  mMod: 1;
+    uint  aMod: 1;
+    uint  sLBG: 1;
+    uint  ALP: 8;
+  } options;
+  uint64_t value;
+} unionPMode;
+
+typedef union {
+  struct {
+    uint64_t  DX: 12;
+    uint64_t  DY: 11;
+
+  /* OPCIONAL: Use caso queira manipular a escala da tela */
+    uint64_t  MAGH: 4;
+    uint64_t  MAGV: 2;
+
+    uint64_t  DW: 12;
+    uint64_t  DH: 11;
+  } options;
+  uint64_t value;
+} unionDisplay;
+
+typedef struct {
+  uint64_t  screenWidth1;
+  uint64_t  screenHeight1;
+
+  /* OPCIONAL: Somente use caso você quiser usar
+  o segunda tela / framebuffer 2 */
+  uint64_t  screenWidth2;
+  uint64_t  screenHeight2;
+
+  /* a GS pode usar dois displays, são ativadas a partir da enDisplay1 e da enDisplay2
+  Opções de Alpha Blending ou alpha são consideradas com outros registradores abaixo
+  Onde voce pode usar o alpha do primeiro ou do segundo Display */
+  uint64_t  enDisplay1;
+  uint64_t  enDisplay2;
+  uint64_t  crtMOD; /* Não sei direto explicar essa, mas não aconselho mexer, é tipo um Enable pro CRT */
+  uint64_t  mMod; /* 0 -> Valor do Primeiro Display será usado; 1 -> Valor do registrador ALP será usado */
+  uint64_t  aMod; /* 0 -> Valor do Primeiro Display será usado; 1 -> Valor do Segundo Display será usado */
+  uint64_t  disAlpha; /* Valor setado pra ALPHA geral do Display */
+  uint64_t color;
+
+  unionPMode    pMode;
+  unionDisplay  Display1;
+  unionDisplay  Display2;
+  unionFrameBuffer  DispFB1;
+  unionFrameBuffer  DispFB2;
+} DisplayOptions;
+
+static void initializeGS(GSmain* gs, DisplayOptions* options) {
+  *gs->pMode = 0;
+  *gs->Display1 = 0;
+  *gs->DispFB1 = 0;
+  *gs->BgColor = 0;
+
+  if (options->enDisplay1) {
+    options->pMode.options.en1 = 1;
+  }
+  if (options->enDisplay2) {
+    options->pMode.options.en2 = 1;
+  }
+  if (options->crtMOD) {
+    options->pMode.options.crtMD = 1;
+  }
+
+  if (options->screenWidth1 != 0 || options->screenHeight1 != 0) {
+    if (options->Display1.options.MAGH == 0 || options->Display1.options.MAGV == 0) {
+      options->Display1.options.MAGH = 1; 
+      options->Display1.options.MAGV = 1;
+    }
+  }
+
+  /* WARNING: Isso apenas seta os valores do segundo display
+  mas somente será usado caso a opção enDisplay1 esteja ativa */
+  if (options->enDisplay2) {
+    if (options->screenWidth2 != 0 || options->screenHeight2 != 0) {
+      if (options->Display2.options.MAGH == 0 || options->Display2.options.MAGV == 0) {
+        options->Display2.options.MAGH = 1; 
+        options->Display2.options.MAGV = 1;
+      }
+    }
+  }
+
+  if (options->DispFB1.options.PSM == 0) {
+    options->DispFB1.options.PSM = PSMCT32; /* Padrão usado */
+  }
+
+  if (options->enDisplay2) {
+    if (options->DispFB1.options.PSM == 0) {
+      options->DispFB1.options.PSM = PSMCT32; /* Padrão usado */
+    }
+  }
+
+  options->DispFB1.options.FBP = (0x2000 / 2048);
+  options->DispFB1.options.FBW = (options->Display1.options.DW / 64);
+  options->DispFB1.options.DBX = (options->Display1.options.DX);
+  options->DispFB1.options.DBY = (options->Display1.options.DY);
+
+  *gs->pMode = options->pMode.value;
+  *gs->Display1 = options->Display1.value;
+  *gs->Display2 = options->Display2.value;
+  *gs->DispFB1 = options->DispFB1.value;
+  *gs->DispFB2 = options->DispFB2.value;
+  *gs->BgColor = options->color;
+};
+
+/* Essa função apenas seta registradores basicos, ela é importante
+mas pode ser feito apenas uma atribuição ao invés de uma função */
+static void callGS(GSmain* gs) {
+  gs->pMode = (uint64_t*) 0x12000000;
+  gs->BgColor = (uint64_t*) 0x120000E0;
+  gs->DispFB1 = (uint64_t*) 0x12000070;
+  gs->Display1 = (uint64_t*) 0x12000080;
+  gs->DispFB2 = (uint64_t*) 0x12000090;
+  gs->Display2 = (uint64_t*) 0x120000A0;
+}
+
+GSmain gsMain;
+DisplayOptions gsOptions;
+
+int main() {
+  callGS(&gsMain);
+
+  gsOptions.enDisplay1 = 1;
+  gsOptions.enDisplay2 = 0;
+  gsOptions.crtMOD = 1;
+  gsOptions.disAlpha = 0xFF;
+  gsOptions.color = 0xFFFFFF;
+
+  initializeGS(&gsMain, &gsOptions);
+
+  while (1) {};
+  return 0;
+}
